@@ -1,0 +1,26 @@
+/out/
+/release/
+/_CPack_Packages/
+/.vs/
+/.vscode/
+*.user
+*.partial-*
+*.db-wal
+*.db-shm
+/CardIngest-*.zip
+*.pdb
+*.ilk
+/sqlite-amalgamation-*.zip
+/blake3-*.zip
+
+# Keep only the vendored sources used by the CMake build. The upstream archives
+# contain unrelated workflows, Rust tooling, and release automation.
+/third_party/BLAKE3-1.8.6/*
+!/third_party/BLAKE3-1.8.6/c/
+!/third_party/BLAKE3-1.8.6/c/**
+!/third_party/BLAKE3-1.8.6/LICENSE_A2
+!/third_party/BLAKE3-1.8.6/LICENSE_A2LLVM
+!/third_party/BLAKE3-1.8.6/LICENSE_CC0
+/third_party/sqlite-amalgamation-3530300/*
+!/third_party/sqlite-amalgamation-3530300/sqlite3.c
+!/third_party/sqlite-amalgamation-3530300/sqlite3.h

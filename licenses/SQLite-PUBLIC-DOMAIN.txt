@@ -1,0 +1,5 @@
+SQLite is in the public domain.
+
+The SQLite authors provide the project without copyright restrictions. See the official SQLite
+copyright page for the full dedication and blessing. CardIngest vendors the unmodified 3.53.3
+amalgamation source identified in THIRD_PARTY_NOTICES.md.
