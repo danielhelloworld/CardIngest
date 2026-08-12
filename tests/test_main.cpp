@@ -12,6 +12,7 @@
 #include "cardingest/transfer/copy_state_machine.hpp"
 #include "cardingest/transfer/safe_transfer_engine.hpp"
 #include "cardingest/verification/blake3_hash_provider.hpp"
+#include "cardingest/processing/processing_pipeline.hpp"
 
 #include <chrono>
 #include <algorithm>
@@ -254,7 +255,7 @@ void testSQLiteCatalog() {
         cardingest::SQLiteCatalog catalog(databasePath);
         std::cout << "  catalog: pragmas\n" << std::flush;
         expect(catalog.sqliteVersionNumber() >= 3051003, "Embedded SQLite meets the minimum safe version");
-        expect(catalog.schemaVersion() == 5, "All catalog migrations are applied");
+        expect(catalog.schemaVersion() == 6, "All catalog migrations are applied");
         expect(catalog.journalMode() == "wal", "Catalog uses WAL journaling");
 
         cardingest::VolumeInfo sessionVolume;
@@ -345,6 +346,34 @@ void testSQLiteCatalog() {
         catalog.assignImportSessionProject(sessionId, std::nullopt);
         expect(catalog.recentImportSessions().front().projectName.empty(),
             "A software project link can be removed without deleting imported materials");
+
+        const auto processorInput = temporary.path() / "library/Video/clip.mp4";
+        const auto processorOutput = temporary.path() / "library/Proxies/Video/clip_proxy.mp4";
+        writeFile(processorInput, "video");
+        const auto processingId = catalog.enqueueProcessingJob(
+            sessionId, "ffmpeg.proxy", processorInput, processorOutput, 50'000'000);
+        const auto queued = catalog.nextQueuedProcessingJob();
+        expect(processingId > 0 && queued && queued->pluginId == "ffmpeg.proxy" &&
+               queued->expectedDuration100ns == 50'000'000,
+            "Processing plug-in jobs are durably queued with media duration");
+        catalog.updateProcessingJob(processingId, cardingest::ProcessingJobState::Running, 0.5);
+        expect(catalog.processingJobs().front().state == cardingest::ProcessingJobState::Running &&
+               catalog.processingJobs().front().progress == 0.5,
+            "Processing progress survives catalog reloads");
+        catalog.retryProcessingJob(processingId);
+        expect(catalog.nextQueuedProcessingJob()->jobId == processingId,
+            "Failed or interrupted processing can be safely requeued");
+
+        cardingest::ProcessingSelection selection;
+        selection.sourceDirectories.push_back("DCIM/VIDEO");
+        expect(cardingest::ProcessingPipeline::selectionMatches(
+                temporary.path() / "card", temporary.path() / "card/DCIM/VIDEO/a.mp4", selection) &&
+               !cardingest::ProcessingPipeline::selectionMatches(
+                temporary.path() / "card", temporary.path() / "card/DCIM/PHOTO/a.jpg", selection),
+            "Processing selection scopes plug-ins to selected source directories");
+        expect(cardingest::ProcessingPipeline::outputPath(
+                temporary.path() / "library", processorInput, "ffmpeg.proxy") == processorOutput,
+            "Proxy outputs use a separate mirrored tree without touching originals");
 
         const auto recoverySourceRoot = temporary.path() / "reinserted-card";
         writeFile(recoverySourceRoot / "DCIM/recover.bin", "abc");

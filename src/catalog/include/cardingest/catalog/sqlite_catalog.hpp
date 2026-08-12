@@ -84,6 +84,20 @@ public:
         bool destinationHashVerified);
     [[nodiscard]] std::vector<CopyJobRecord> incompleteCopyJobs(
         std::optional<std::string> deviceId = std::nullopt) const;
+    std::int64_t enqueueProcessingJob(
+        std::optional<std::int64_t> sessionId,
+        std::string pluginId,
+        const std::filesystem::path& inputPath,
+        const std::filesystem::path& outputPath,
+        std::uint64_t expectedDuration100ns = 0);
+    [[nodiscard]] std::vector<ProcessingJobRecord> processingJobs(std::size_t limit = 100) const;
+    [[nodiscard]] std::optional<ProcessingJobRecord> nextQueuedProcessingJob() const;
+    void updateProcessingJob(
+        std::int64_t jobId,
+        ProcessingJobState state,
+        double progress,
+        std::string errorDetail = {});
+    void retryProcessingJob(std::int64_t jobId);
 
     [[nodiscard]] int schemaVersion() const;
     [[nodiscard]] std::string journalMode() const;

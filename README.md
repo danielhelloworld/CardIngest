@@ -12,6 +12,12 @@ history, official BLAKE3, durable partial-file transfer, recovery reconciliation
 technical logs, and bounded per-device scheduling. The desktop shell is native Win32 +
 Direct2D/DirectWrite and does not use Qt.
 
+Optional post-import processing uses a durable plug-in queue. Built-in adapters can generate
+FFmpeg review proxies or invoke Gyroflow CLI stabilization for all imported videos, selected source
+directories, or selected files. Processing begins only after verified import, never overwrites
+originals, and writes to separate `Proxies` and `Processed/Gyroflow` trees. See
+[`docs/PROCESSING_PLUGINS.md`](docs/PROCESSING_PLUGINS.md).
+
 ## Current build
 
 Open a Visual Studio 2022 developer shell, then run:

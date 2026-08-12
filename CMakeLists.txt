@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(CardIngest VERSION 0.1.0 LANGUAGES C CXX)
+project(CardIngest VERSION 0.2.0 LANGUAGES C CXX)
 
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
@@ -126,6 +126,15 @@ target_include_directories(cardingest-recovery PUBLIC src/recovery/include)
 target_link_libraries(cardingest-recovery PUBLIC cardingest-catalog cardingest-domain)
 cardingest_set_warnings(cardingest-recovery)
 
+if(WIN32)
+    add_library(cardingest-processing STATIC
+        src/processing/processing_pipeline.cpp
+    )
+    target_include_directories(cardingest-processing PUBLIC src/processing/include)
+    target_link_libraries(cardingest-processing PUBLIC cardingest-domain cardingest-catalog)
+    cardingest_set_warnings(cardingest-processing)
+endif()
+
 add_library(cardingest-scheduler STATIC
     src/scheduler/import_scheduler.cpp
 )
@@ -158,6 +167,7 @@ if(WIN32)
         cardingest-recovery
         cardingest-scheduler
         cardingest-application
+        cardingest-processing
     )
     cardingest_set_warnings(cardingest-cli)
 
@@ -170,6 +180,7 @@ if(WIN32)
         cardingest-metadata
         cardingest-scanner
         cardingest-transfer
+        cardingest-processing
         d2d1
         dwrite
         ole32
@@ -202,7 +213,7 @@ if(CARDINGEST_BUILD_TESTS)
     )
     if(WIN32)
         target_link_libraries(cardingest-tests PRIVATE
-            cardingest-device cardingest-metadata cardingest-application)
+            cardingest-device cardingest-metadata cardingest-application cardingest-processing)
     endif()
     cardingest_set_warnings(cardingest-tests)
     add_test(NAME cardingest-core COMMAND cardingest-tests)

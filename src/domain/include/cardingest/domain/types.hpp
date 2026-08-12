@@ -72,6 +72,14 @@ enum class VerificationMode {
     Strict
 };
 
+enum class ProcessingJobState {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed
+};
+
 enum class DeviceEventType {
     Arrived,
     RemovalPending,
@@ -224,6 +232,20 @@ struct DeviceProfileRecord {
     std::string model;
     std::string timezoneId;
     bool userConfirmed{false};
+};
+
+struct ProcessingJobRecord {
+    std::int64_t jobId{0};
+    std::optional<std::int64_t> sessionId;
+    std::string pluginId;
+    std::filesystem::path inputPath;
+    std::filesystem::path outputPath;
+    ProcessingJobState state{ProcessingJobState::Queued};
+    double progress{0.0};
+    std::uint64_t expectedDuration100ns{0};
+    std::string errorDetail;
+    std::string createdUtc;
+    std::string updatedUtc;
 };
 
 } // namespace cardingest

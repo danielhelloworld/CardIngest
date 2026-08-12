@@ -5,6 +5,7 @@
 #include "cardingest/metadata/windows_shell_metadata_provider.hpp"
 #include "cardingest/scanner/media_scanner.hpp"
 #include "cardingest/transfer/safe_transfer_engine.hpp"
+#include "cardingest/processing/processing_pipeline.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
@@ -16,6 +17,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <filesystem>
 #include <format>
@@ -42,6 +44,7 @@ struct SourceStats {
 };
 
 enum class ImportScope { All, SelectedDirectories };
+enum class ProcessingScope { AllImportedVideos, SelectedDirectories, SelectedFiles };
 
 D2D1_COLOR_F color(const UINT32 rgb, const float alpha = 1.0F) {
     if (!lightTheme) return D2D1::ColorF(rgb, alpha);
@@ -209,11 +212,14 @@ private:
         case WM_APP + 1: app->refreshDevices(); return 0;
         case WM_APP + 2: InvalidateRect(window, nullptr, FALSE); return 0;
         case WM_APP + 3: app->loadHistory(); InvalidateRect(window, nullptr, FALSE); return 0;
+        case WM_APP + 4: app->loadProcessingJobs(); InvalidateRect(window, nullptr, FALSE); return 0;
         case WM_DESTROY:
             app->importThread_.request_stop();
             app->importThread_ = std::jthread{};
             app->probeThread_.request_stop();
             app->probeThread_ = std::jthread{};
+            app->processingThread_.request_stop();
+            app->processingThread_ = std::jthread{};
             app->monitor_.stop();
             PostQuitMessage(0);
             return 0;
@@ -323,7 +329,7 @@ private:
         text(L"可靠拷卡工作台", D2D1::RectF(90, 65, 225, 88), smallFormat_.Get(), color(0x7E91A4));
 
         const std::vector<std::wstring> nav{
-            L"设备与导入", L"导入历史", L"目录规则", L"校验中心", L"设置", L"项目管理"};
+            L"设备与导入", L"导入历史", L"目录规则", L"校验中心", L"设置", L"项目管理", L"处理队列"};
         navRects_.clear();
         for (std::size_t index = 0; index < nav.size(); ++index) {
             const float top = 125.0F + static_cast<float>(index) * 52.0F;
@@ -498,6 +504,8 @@ private:
             D2D1::RectF(size.width - 148, actionY + 78, size.width - 62, actionY + 101),
             buttonFormat_.Get(), canImport ? color(0x07100F) : (importing ? color(0xE08C8C) : color(0x647683)));
 
+        proxyToggleRect_ = gyroflowToggleRect_ = processAllRect_ =
+            processDirectoriesRect_ = processFilesRect_ = D2D1::RectF();
         if (preview && !importing) drawPlanPreview(size, left, actionY, *preview);
 
         if (currentPage_ == 1) drawHistory(size, left);
@@ -505,6 +513,7 @@ private:
         else if (currentPage_ == 3) drawVerification(size, left);
         else if (currentPage_ == 4) drawSettings(size, left);
         else if (currentPage_ == 5) drawProjects(size, left);
+        else if (currentPage_ == 6) drawProcessingQueue(size, left);
 
         drawPointerFeedback();
 
@@ -551,6 +560,15 @@ private:
             for (const auto rect : projectSessionLinkRects_) if (contains(rect, x, y)) return rect;
             return std::nullopt;
         }
+        if (currentPage_ == 6) {
+            if (contains(processingRunRect_, x, y)) return processingRunRect_;
+            if (contains(ffmpegPathRect_, x, y)) return ffmpegPathRect_;
+            if (contains(gyroflowPathRect_, x, y)) return gyroflowPathRect_;
+            if (contains(ffmpegDownloadRect_, x, y)) return ffmpegDownloadRect_;
+            if (contains(gyroflowDownloadRect_, x, y)) return gyroflowDownloadRect_;
+            for (const auto rect : processingRetryRects_) if (contains(rect, x, y)) return rect;
+            return std::nullopt;
+        }
         if (currentPage_ != 0) return std::nullopt;
         if (contains(addDeviceRect_, x, y)) return addDeviceRect_;
         if (contains(refreshRect_, x, y)) return refreshRect_;
@@ -567,6 +585,11 @@ private:
         if (contains(partialScopeRect_, x, y)) return partialScopeRect_;
         if (contains(destinationRect_, x, y)) return destinationRect_;
         if (contains(importRect_, x, y)) return importRect_;
+        if (contains(proxyToggleRect_, x, y)) return proxyToggleRect_;
+        if (contains(gyroflowToggleRect_, x, y)) return gyroflowToggleRect_;
+        if (contains(processAllRect_, x, y)) return processAllRect_;
+        if (contains(processDirectoriesRect_, x, y)) return processDirectoriesRect_;
+        if (contains(processFilesRect_, x, y)) return processFilesRect_;
         return std::nullopt;
     }
 
@@ -630,6 +653,7 @@ private:
                 currentPage_ = index;
                 if (currentPage_ == 1) loadHistory();
                 if (currentPage_ == 5) loadProjects();
+                if (currentPage_ == 6) loadProcessingJobs();
                 InvalidateRect(window_, nullptr, FALSE);
                 return;
             }
@@ -692,6 +716,20 @@ private:
             InvalidateRect(window_, nullptr, FALSE);
             return;
         }
+        if (currentPage_ == 6) {
+            if (contains(processingRunRect_, x, y)) startProcessingQueue();
+            if (contains(ffmpegPathRect_, x, y)) selectProcessorExecutable("ffmpeg_path", L"选择 ffmpeg.exe");
+            if (contains(gyroflowPathRect_, x, y)) selectProcessorExecutable("gyroflow_path", L"选择 Gyroflow.exe");
+            if (contains(ffmpegDownloadRect_, x, y)) openProcessorDownload(
+                L"https://ffmpeg.org/download.html", L"已在浏览器打开 FFmpeg 官方下载页");
+            if (contains(gyroflowDownloadRect_, x, y)) openProcessorDownload(
+                L"https://gyroflow.xyz/download", L"已在浏览器打开 Gyroflow 官方下载页");
+            for (std::size_t index = 0; index < processingRetryRects_.size(); ++index) {
+                if (contains(processingRetryRects_[index], x, y)) retryProcessingJob(processingRetryIndices_[index]);
+            }
+            InvalidateRect(window_, nullptr, FALSE);
+            return;
+        }
         if (currentPage_ != 0) return;
         if (contains(addDeviceRect_, x, y)) {
             addManualDevice();
@@ -731,6 +769,15 @@ private:
                 importThread_.request_stop();
             }
         } else {
+            if (contains(proxyToggleRect_, x, y)) processingSelection_.proxy = !processingSelection_.proxy;
+            if (contains(gyroflowToggleRect_, x, y)) processingSelection_.gyroflow = !processingSelection_.gyroflow;
+            if (contains(processAllRect_, x, y)) {
+                processingScope_ = ProcessingScope::AllImportedVideos;
+                processingSelection_.sourceFiles.clear();
+                processingSelection_.sourceDirectories.clear();
+            }
+            if (contains(processDirectoriesRect_, x, y)) selectProcessingDirectories();
+            if (contains(processFilesRect_, x, y)) selectProcessingFiles();
             if (contains(projectRect_, x, y)) selectProject();
             if (contains(allScopeRect_, x, y)) {
                 importScope_ = ImportScope::All;
@@ -763,6 +810,8 @@ private:
             }
             if (const auto naming = catalog.setting("normalized_naming")) normalizedNaming_ = *naming == "true";
             if (const auto activeProject = catalog.setting("active_project")) projectName_ = *activeProject;
+            if (const auto path = catalog.setting("ffmpeg_path")) processorConfig_.ffmpegExecutable = wide(*path);
+            if (const auto path = catalog.setting("gyroflow_path")) processorConfig_.gyroflowExecutable = wide(*path);
             projects_ = catalog.projects(showArchivedProjects_);
             std::lock_guard lock(importMutex_);
             for (const auto& device : devices_) {
@@ -776,6 +825,168 @@ private:
             }
         } catch (const std::exception& error) {
             historyError_ = wide(error.what());
+        }
+    }
+
+    void loadProcessingJobs() {
+        processingJobs_.clear();
+        if (destination_.empty()) return;
+        try {
+            cardingest::SQLiteCatalog catalog(destination_ / ".cardingest/catalog.db");
+            processingJobs_ = catalog.processingJobs(100);
+            if (const auto path = catalog.setting("ffmpeg_path")) processorConfig_.ffmpegExecutable = wide(*path);
+            if (const auto path = catalog.setting("gyroflow_path")) processorConfig_.gyroflowExecutable = wide(*path);
+        } catch (const std::exception& error) {
+            processingStatus_ = L"加载处理队列失败：" + wide(error.what());
+        }
+    }
+
+    void startProcessingQueue() {
+        if (destination_.empty() || processingRunning_) return;
+        processingRunning_ = true;
+        processingStatus_ = L"正在运行媒体处理队列…";
+        const auto destination = destination_;
+        const auto config = processorConfig_;
+        processingThread_ = std::jthread([this, destination, config](const std::stop_token token) {
+            try {
+                cardingest::SQLiteCatalog catalog(destination / ".cardingest/catalog.db");
+                cardingest::ProcessingPipeline pipeline(config);
+                pipeline.runQueued(catalog, token, [&](const cardingest::ProcessingEvent& event) {
+                    std::lock_guard lock(importMutex_);
+                    processingStatus_ = (event.pluginId == "ffmpeg.proxy" ? L"代理：" : L"防抖：") +
+                        event.inputPath.filename().wstring() + std::format(L"  {:.0f}%", event.progress * 100.0);
+                    PostMessageW(window_, WM_APP + 4, 0, 0);
+                });
+                std::lock_guard lock(importMutex_);
+                processingStatus_ = L"处理队列已完成";
+            } catch (const std::exception& error) {
+                std::lock_guard lock(importMutex_);
+                processingStatus_ = L"处理队列失败：" + wide(error.what());
+            }
+            processingRunning_ = false;
+            PostMessageW(window_, WM_APP + 4, 0, 0);
+        });
+    }
+
+    void retryProcessingJob(const std::size_t jobIndex) {
+        if (jobIndex >= processingJobs_.size() || destination_.empty()) return;
+        try {
+            cardingest::SQLiteCatalog catalog(destination_ / ".cardingest/catalog.db");
+            catalog.retryProcessingJob(processingJobs_[jobIndex].jobId);
+            loadProcessingJobs();
+        } catch (const std::exception& error) {
+            processingStatus_ = L"重新排队失败：" + wide(error.what());
+        }
+    }
+
+    void selectProcessorExecutable(const std::string& settingKey, const wchar_t* title) {
+        static constexpr COMDLG_FILTERSPEC filters[]{{L"Windows 程序", L"*.exe"}};
+        const auto selected = pickFiles(title, {}, filters, 1);
+        if (selected.empty() || destination_.empty()) return;
+        try {
+            cardingest::SQLiteCatalog catalog(destination_ / ".cardingest/catalog.db");
+            catalog.setSetting(settingKey, utf8Path(selected.front()));
+            if (settingKey == "ffmpeg_path") processorConfig_.ffmpegExecutable = selected.front();
+            else processorConfig_.gyroflowExecutable = selected.front();
+            loadProcessingJobs();
+        } catch (const std::exception& error) {
+            processingStatus_ = L"保存处理器路径失败：" + wide(error.what());
+        }
+    }
+
+    void openProcessorDownload(const wchar_t* url, const wchar_t* successMessage) {
+        const auto result = reinterpret_cast<INT_PTR>(
+            ShellExecuteW(window_, L"open", url, nullptr, nullptr, SW_SHOWNORMAL));
+        processingStatus_ = result > 32 ? successMessage :
+            L"无法打开浏览器，请检查系统默认浏览器设置";
+    }
+
+    static std::wstring processingStateLabel(const cardingest::ProcessingJobState state) {
+        switch (state) {
+        case cardingest::ProcessingJobState::Queued: return L"等待中";
+        case cardingest::ProcessingJobState::Running: return L"处理中";
+        case cardingest::ProcessingJobState::Completed: return L"已完成";
+        case cardingest::ProcessingJobState::Cancelled: return L"已取消";
+        case cardingest::ProcessingJobState::Failed: return L"失败";
+        }
+        return L"未知";
+    }
+
+    void drawProcessingQueue(const D2D1_SIZE_F size, const float left) {
+        std::wstring processingStatus;
+        {
+            std::lock_guard lock(importMutex_);
+            processingStatus = processingStatus_;
+        }
+        const auto background = brush(color(0x0A0F16));
+        target_->FillRectangle(D2D1::RectF(250, 18, size.width, size.height), background.Get());
+        text(L"处理队列", D2D1::RectF(left, 35, 600, 78), titleFormat_.Get(), color(0xF2F7FA));
+        text(L"导入和 BLAKE3 校验完成后运行；原始素材永不覆盖",
+            D2D1::RectF(left, 82, size.width - 40, 108), bodyFormat_.Get(), color(0x8798A8));
+        rounded(D2D1::RectF(left, 132, size.width - 30, 250), 15, color(0x111A24));
+        cardingest::ProcessingPipeline pipeline(processorConfig_);
+        const auto ffmpeg = pipeline.ffmpegExecutable();
+        const auto gyroflow = pipeline.gyroflowExecutable();
+        text(L"FFmpeg：" + (ffmpeg.empty() ? std::wstring(L"未找到") : ffmpeg.wstring()),
+            D2D1::RectF(left + 20, 151, left + 480, 176), smallFormat_.Get(),
+            ffmpeg.empty() ? color(0xDE9A82) : color(0x73C9BD));
+        text(L"Gyroflow：" + (gyroflow.empty() ? std::wstring(L"未找到") : gyroflow.wstring()),
+            D2D1::RectF(left + 20, 184, left + 480, 209), smallFormat_.Get(),
+            gyroflow.empty() ? color(0xDE9A82) : color(0x73C9BD));
+        ffmpegDownloadRect_ = D2D1::RectF(left + 500, 151, left + 620, 188);
+        gyroflowDownloadRect_ = D2D1::RectF(left + 630, 151, left + 765, 188);
+        processingRunRect_ = D2D1::RectF(left + 775, 151, left + 855, 232);
+        ffmpegPathRect_ = D2D1::RectF(left + 500, 195, left + 620, 232);
+        gyroflowPathRect_ = D2D1::RectF(left + 630, 195, left + 765, 232);
+        rounded(ffmpegDownloadRect_, 10, color(0x18332F));
+        rounded(gyroflowDownloadRect_, 10, color(0x18332F));
+        rounded(ffmpegPathRect_, 10, color(0x1A2731));
+        rounded(gyroflowPathRect_, 10, color(0x1A2731));
+        rounded(processingRunRect_, 10, processingRunning_ ? color(0x203039) : color(0x18332F));
+        text(L"↓ 下载 FFmpeg", D2D1::RectF(left + 521, 160, left + 606, 184), smallFormat_.Get(), color(0x9BEDE1));
+        text(L"↓ 下载 Gyroflow", D2D1::RectF(left + 650, 160, left + 750, 184), smallFormat_.Get(), color(0x9BEDE1));
+        text(L"设置路径", D2D1::RectF(left + 527, 204, left + 594, 228), smallFormat_.Get(), color(0xA8B8C5));
+        text(L"设置路径", D2D1::RectF(left + 663, 204, left + 732, 228), smallFormat_.Get(), color(0xA8B8C5));
+        text(processingRunning_ ? L"处理中" : L"运行", D2D1::RectF(left + 796, 181, left + 840, 207),
+            buttonFormat_.Get(), processingRunning_ ? color(0x647683) : color(0x39D9C4));
+        if (!processingStatus.empty()) text(processingStatus, D2D1::RectF(left, 258, size.width - 40, 282),
+            smallFormat_.Get(), color(0x63DCCA));
+
+        processingRetryRects_.clear();
+        processingRetryIndices_.clear();
+        float y = 298.0F;
+        const std::size_t maximumRows = size.height > y ? static_cast<std::size_t>((size.height - y - 20) / 72) : 0;
+        const std::size_t shown = (std::min)(processingJobs_.size(), maximumRows);
+        for (std::size_t index = 0; index < shown; ++index) {
+            const auto& job = processingJobs_[index];
+            rounded(D2D1::RectF(left, y, size.width - 30, y + 62), 13, color(0x101923));
+            text(job.pluginId == "ffmpeg.proxy" ? L"代理" : L"Gyroflow 防抖",
+                D2D1::RectF(left + 18, y + 10, left + 150, y + 34), bodyFormat_.Get(), color(0xEDF4F7));
+            text(job.inputPath.filename().wstring() + L"  →  " + job.outputPath.filename().wstring(),
+                D2D1::RectF(left + 150, y + 11, size.width - 285, y + 34), smallFormat_.Get(), color(0x91A2B1));
+            auto detail = processingStateLabel(job.state) + std::format(L"  ·  {:.0f}%", job.progress * 100.0);
+            if (!job.errorDetail.empty()) detail += L"  ·  " + wide(job.errorDetail);
+            text(detail, D2D1::RectF(left + 18, y + 38, size.width - 220, y + 58), smallFormat_.Get(),
+                job.state == cardingest::ProcessingJobState::Failed ? color(0xDE9A82) : color(0x718495));
+            D2D1_RECT_F retry{};
+            if (job.state == cardingest::ProcessingJobState::Failed ||
+                job.state == cardingest::ProcessingJobState::Cancelled ||
+                (job.state == cardingest::ProcessingJobState::Running && !processingRunning_)) {
+                retry = D2D1::RectF(size.width - 180, y + 13, size.width - 50, y + 50);
+                rounded(retry, 9, color(0x18332F));
+                text(L"重新排队", D2D1::RectF(size.width - 153, y + 22, size.width - 76, y + 45),
+                    smallFormat_.Get(), color(0x9BEDE1));
+            }
+            processingRetryRects_.push_back(retry);
+            processingRetryIndices_.push_back(index);
+            y += 72.0F;
+        }
+        if (processingJobs_.empty()) {
+            rounded(D2D1::RectF(left, 298, size.width - 30, 372), 13, color(0x101923));
+            text(L"暂无处理任务", D2D1::RectF(left + 20, 315, size.width - 60, 343),
+                headingFormat_.Get(), color(0x93A2B1));
+            text(L"分析导入后勾选代理或 Gyroflow，并选择全部视频、目录或文件。",
+                D2D1::RectF(left + 20, 346, size.width - 60, 368), smallFormat_.Get(), color(0x607383));
         }
     }
 
@@ -912,10 +1123,33 @@ private:
             text(metrics[index].second, D2D1::RectF(x + 14, metricsBottom - 24, x + width - 10, metricsBottom - 3),
                 smallFormat_.Get(), color(0x718495));
         }
+        const float processingY = compact ? 382.0F : 418.0F;
+        proxyToggleRect_ = D2D1::RectF(left + 36, processingY, left + 178, processingY + 34);
+        gyroflowToggleRect_ = D2D1::RectF(left + 188, processingY, left + 346, processingY + 34);
+        processAllRect_ = D2D1::RectF(left + 364, processingY, left + 456, processingY + 34);
+        processDirectoriesRect_ = D2D1::RectF(left + 466, processingY, left + 574, processingY + 34);
+        processFilesRect_ = D2D1::RectF(left + 584, processingY, left + 678, processingY + 34);
+        rounded(proxyToggleRect_, 9, processingSelection_.proxy ? color(0x18332F) : color(0x1A2731));
+        rounded(gyroflowToggleRect_, 9, processingSelection_.gyroflow ? color(0x18332F) : color(0x1A2731));
+        rounded(processAllRect_, 9, processingScope_ == ProcessingScope::AllImportedVideos ? color(0x18332F) : color(0x1A2731));
+        rounded(processDirectoriesRect_, 9, processingScope_ == ProcessingScope::SelectedDirectories ? color(0x18332F) : color(0x1A2731));
+        rounded(processFilesRect_, 9, processingScope_ == ProcessingScope::SelectedFiles ? color(0x18332F) : color(0x1A2731));
+        text(processingSelection_.proxy ? L"✓ 自动转代理" : L"自动转代理",
+            D2D1::RectF(left + 52, processingY + 7, left + 166, processingY + 29), smallFormat_.Get(),
+            processingSelection_.proxy ? color(0x9BEDE1) : color(0xA8B8C5));
+        text(processingSelection_.gyroflow ? L"✓ Gyroflow 防抖" : L"Gyroflow 防抖",
+            D2D1::RectF(left + 204, processingY + 7, left + 332, processingY + 29), smallFormat_.Get(),
+            processingSelection_.gyroflow ? color(0x9BEDE1) : color(0xA8B8C5));
+        text(L"全部视频", D2D1::RectF(left + 380, processingY + 7, left + 448, processingY + 29),
+            smallFormat_.Get(), color(0xA8B8C5));
+        text(L"选择目录", D2D1::RectF(left + 483, processingY + 7, left + 558, processingY + 29),
+            smallFormat_.Get(), color(0xA8B8C5));
+        text(L"选择文件", D2D1::RectF(left + 601, processingY + 7, left + 666, processingY + 29),
+            smallFormat_.Get(), color(0xA8B8C5));
         if (compact) return;
         text(L"预计写入 " + dataSize(preview.transferBytes) + L"，默认执行完整 BLAKE3 目标复读校验",
-            D2D1::RectF(left + 36, 430, size.width - 70, 456), bodyFormat_.Get(), color(0xB7C6D1));
-        float y = 468.0F;
+            D2D1::RectF(left + 36, 462, size.width - 70, 488), bodyFormat_.Get(), color(0xB7C6D1));
+        float y = 498.0F;
         const std::size_t shown = std::min<std::size_t>(preview.plan.size(), 4);
         for (std::size_t index = 0; index < shown && y + 25 < actionY - 18; ++index) {
             const auto& entry = preview.plan[index];
@@ -1423,13 +1657,15 @@ private:
         const auto includedDirectories = importScope_ == ImportScope::SelectedDirectories ?
             includedDirectories_ : std::vector<std::filesystem::path>{};
         const auto projectName = projectName_;
+        const auto processingSelection = processingSelection_;
+        const auto processorConfig = processorConfig_;
         std::shared_ptr<const cardingest::ImportPreview> preview;
         {
             std::lock_guard lock(importMutex_);
             preview = preview_;
         }
         importThread_ = std::jthread([this, source, destination, preview, verificationMode,
-            includedDirectories, projectName](const std::stop_token token) {
+            includedDirectories, projectName, processingSelection, processorConfig](const std::stop_token token) {
             try {
                 cardingest::ImportService service;
                 const cardingest::ImportRequest request{source, destination,
@@ -1457,9 +1693,30 @@ private:
                     importStatus_ = wide(event.message);
                     PostMessageW(window_, WM_APP + 2, 0, 0);
                 });
+                std::size_t queued = 0;
+                if (processingSelection.proxy || processingSelection.gyroflow) {
+                    cardingest::SQLiteCatalog catalog(destination / ".cardingest/catalog.db");
+                    cardingest::ProcessingPipeline pipeline(processorConfig);
+                    queued = pipeline.enqueue(catalog, summary.sessionId, source, destination,
+                        preview->plan, processingSelection);
+                    if (queued > 0) {
+                        {
+                            std::lock_guard lock(importMutex_);
+                            importStatus_ = std::format(L"导入完成，已排队 {} 个处理任务", queued);
+                        }
+                        PostMessageW(window_, WM_APP + 4, 0, 0);
+                        pipeline.runQueued(catalog, token, [&](const cardingest::ProcessingEvent& event) {
+                            std::lock_guard lock(importMutex_);
+                            importStatus_ = (event.pluginId == "ffmpeg.proxy" ? L"正在生成代理：" : L"正在防抖：") +
+                                event.inputPath.filename().wstring() + std::format(L"  {:.0f}%", event.progress * 100.0);
+                            PostMessageW(window_, WM_APP + 2, 0, 0);
+                        });
+                    }
+                }
                 std::lock_guard lock(importMutex_);
-                importStatus_ = std::format(L"导入完成：新增 {}，跳过 {}",
-                    summary.imported, summary.skipped);
+                importStatus_ = queued == 0 ? std::format(L"导入完成：新增 {}，跳过 {}",
+                    summary.imported, summary.skipped) : std::format(L"导入和自动处理完成：新增 {}，处理任务 {}",
+                    summary.imported, queued);
                 preview_.reset();
                 importing_ = false;
             } catch (const cardingest::TransferError& error) {
@@ -1571,6 +1828,41 @@ private:
         return result;
     }
 
+    std::vector<std::filesystem::path> pickFiles(
+        const wchar_t* title,
+        const std::filesystem::path& initial,
+        const COMDLG_FILTERSPEC* filters = nullptr,
+        const UINT filterCount = 0) const {
+        ComPtr<IFileOpenDialog> dialog;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                IID_PPV_ARGS(&dialog)))) return {};
+        DWORD options = 0;
+        dialog->GetOptions(&options);
+        dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST |
+            FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT);
+        dialog->SetTitle(title);
+        if (filters && filterCount) dialog->SetFileTypes(filterCount, filters);
+        ComPtr<IShellItem> initialItem;
+        if (!initial.empty() && SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(), nullptr,
+                IID_PPV_ARGS(&initialItem)))) dialog->SetFolder(initialItem.Get());
+        if (FAILED(dialog->Show(window_))) return {};
+        ComPtr<IShellItemArray> items;
+        if (FAILED(dialog->GetResults(&items))) return {};
+        DWORD count = 0;
+        items->GetCount(&count);
+        std::vector<std::filesystem::path> result;
+        for (DWORD index = 0; index < count; ++index) {
+            ComPtr<IShellItem> item;
+            PWSTR path = nullptr;
+            if (SUCCEEDED(items->GetItemAt(index, &item)) &&
+                SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                result.emplace_back(path);
+                CoTaskMemFree(path);
+            }
+        }
+        return result;
+    }
+
     static bool pathInside(
         const std::filesystem::path& candidate,
         const std::filesystem::path& root) {
@@ -1651,6 +1943,43 @@ private:
         importScope_ = ImportScope::SelectedDirectories;
         preview_.reset();
         importStatus_ = std::format(L"已选择 {} 个目录进行部分导入", includedDirectories_.size());
+    }
+
+    void selectProcessingDirectories() {
+        if (selected_ == noSelection || selected_ >= devices_.size()) return;
+        const auto source = std::filesystem::weakly_canonical(devices_[selected_].rootPath);
+        auto directories = pickFolders(L"选择导入后要自动处理的目录", source);
+        if (directories.empty()) return;
+        for (const auto& directory : directories) {
+            if (!pathInside(std::filesystem::weakly_canonical(directory), source)) {
+                importStatus_ = L"处理目录必须位于当前导入设备中";
+                return;
+            }
+        }
+        processingSelection_.sourceDirectories = std::move(directories);
+        processingSelection_.sourceFiles.clear();
+        processingScope_ = ProcessingScope::SelectedDirectories;
+        importStatus_ = std::format(L"将自动处理所选 {} 个目录内的视频", processingSelection_.sourceDirectories.size());
+    }
+
+    void selectProcessingFiles() {
+        if (selected_ == noSelection || selected_ >= devices_.size()) return;
+        static constexpr COMDLG_FILTERSPEC filters[]{
+            {L"视频素材", L"*.mp4;*.mov;*.mxf;*.mkv;*.webm;*.insv;*.braw"},
+            {L"所有文件", L"*.*"}};
+        const auto source = std::filesystem::weakly_canonical(devices_[selected_].rootPath);
+        auto files = pickFiles(L"选择导入后要自动处理的视频素材", source, filters, 2);
+        if (files.empty()) return;
+        for (const auto& file : files) {
+            if (!pathInside(std::filesystem::weakly_canonical(file), source)) {
+                importStatus_ = L"处理素材必须位于当前导入设备中";
+                return;
+            }
+        }
+        processingSelection_.sourceFiles = std::move(files);
+        processingSelection_.sourceDirectories.clear();
+        processingScope_ = ProcessingScope::SelectedFiles;
+        importStatus_ = std::format(L"将自动处理所选 {} 个视频", processingSelection_.sourceFiles.size());
     }
 
     void selectProject() {
@@ -1737,9 +2066,14 @@ private:
     std::vector<D2D1_RECT_F> projectStateRects_;
     std::vector<D2D1_RECT_F> projectSessionLinkRects_;
     std::vector<std::size_t> projectSessionIndices_;
+    std::vector<D2D1_RECT_F> processingRetryRects_;
+    std::vector<std::size_t> processingRetryIndices_;
     D2D1_RECT_F refreshRect_{}, addDeviceRect_{}, destinationRect_{}, importRect_{}, themeRect_{}, namingRect_{};
     D2D1_RECT_F projectRect_{}, allScopeRect_{}, partialScopeRect_{};
     D2D1_RECT_F projectLibraryRect_{}, newProjectRect_{}, projectRefreshRect_{}, projectArchivedRect_{};
+    D2D1_RECT_F proxyToggleRect_{}, gyroflowToggleRect_{}, processAllRect_{}, processDirectoriesRect_{}, processFilesRect_{};
+    D2D1_RECT_F processingRunRect_{}, ffmpegPathRect_{}, gyroflowPathRect_{};
+    D2D1_RECT_F ffmpegDownloadRect_{}, gyroflowDownloadRect_{};
     std::size_t selected_{noSelection};
     std::filesystem::path destination_;
     ImportScope importScope_{ImportScope::All};
@@ -1749,6 +2083,7 @@ private:
     std::vector<cardingest::ImportSessionRecord> history_;
     std::vector<cardingest::ProjectRecord> projects_;
     std::vector<cardingest::ImportSessionRecord> projectSessions_;
+    std::vector<cardingest::ProcessingJobRecord> processingJobs_;
     bool showArchivedProjects_{false};
     std::wstring historyError_;
     std::string libraryTemplate_{"{year}/{date}/{device_type}/{camera_model}/{media_type}"};
@@ -1761,6 +2096,12 @@ private:
     std::wstring importStatus_;
     std::shared_ptr<cardingest::ImportControl> importControl_;
     std::shared_ptr<const cardingest::ImportPreview> preview_;
+    cardingest::ProcessingSelection processingSelection_;
+    ProcessingScope processingScope_{ProcessingScope::AllImportedVideos};
+    cardingest::ProcessingPluginConfig processorConfig_;
+    std::jthread processingThread_;
+    std::atomic_bool processingRunning_{false};
+    std::wstring processingStatus_;
     std::jthread probeThread_;
     std::string probingDevice_;
     std::map<std::string, cardingest::DeviceClassification> classifications_;
@@ -1794,6 +2135,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             initialPage = 4;
         } else if (std::wstring_view(arguments[index]) == L"--projects") {
             initialPage = 5;
+        } else if (std::wstring_view(arguments[index]) == L"--processing") {
+            initialPage = 6;
         } else if (std::wstring_view(arguments[index]) == L"--light") {
             lightTheme = true;
         }

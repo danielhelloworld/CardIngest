@@ -21,6 +21,9 @@ the window is open. Internal disks are shown for context but cannot be selected 
 6. Select **分析导入**. CardIngest scans, hashes, and displays the counts for new files,
    content duplicates, name conflicts, and the estimated write size.
 7. Review the plan and select **开始导入**. Strict BLAKE3 verification is the GUI default.
+   Optionally enable **自动转代理**, **Gyroflow 防抖**, or both, then choose all imported videos,
+   selected source directories, or individual source files. These jobs start only after the
+   matching imported file has passed verification.
 8. Keep the card connected until the completion message appears. You may close the application;
    the active operation receives a cancellation request and remains recoverable.
 
@@ -45,6 +48,13 @@ re-linked, or removed from the current project from the same page. These operati
 the software link: they never move, copy, rename, or delete media. Technical events are appended
 to `.cardingest/logs/cardingest.log`.
 
+The **处理队列** page shows proxy and stabilization progress, output paths, and failure details.
+It auto-detects `ffmpeg.exe` and `Gyroflow.exe`. The download buttons open the official FFmpeg and
+Gyroflow download pages in the default browser; after installation, use **设置路径** only when a
+tool is still not detected. Failed, cancelled, or interrupted jobs can be requeued. Derived files are written under
+`Proxies` and `Processed/Gyroflow`; CardIngest never alters the imported original. Gyroflow footage
+must contain supported motion data and have a suitable lens profile or preset.
+
 ## Command line
 
 ```powershell
@@ -54,6 +64,9 @@ cardingest-cli import E:\ D:\MediaLibrary
 cardingest-cli import E:\ D:\MediaLibrary --fast
 cardingest-cli config D:\MediaLibrary naming normalized
 cardingest-cli config D:\MediaLibrary template "{year}/{date}/{camera_model}/{media_type}"
+cardingest-cli process D:\MediaLibrary enqueue proxy D:\MediaLibrary\2026\Video\clip.mp4
+cardingest-cli process D:\MediaLibrary run
+cardingest-cli process D:\MediaLibrary status
 ```
 
 Fast mode verifies destination size; strict mode independently re-reads and hashes the

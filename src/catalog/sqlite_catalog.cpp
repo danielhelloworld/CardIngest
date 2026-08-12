@@ -93,6 +93,41 @@ CopyState parseState(const std::string_view state) {
     return CopyState::Failed;
 }
 
+std::string processingStateName(const ProcessingJobState state) {
+    switch (state) {
+    case ProcessingJobState::Queued: return "QUEUED";
+    case ProcessingJobState::Running: return "RUNNING";
+    case ProcessingJobState::Completed: return "COMPLETED";
+    case ProcessingJobState::Cancelled: return "CANCELLED";
+    case ProcessingJobState::Failed: return "FAILED";
+    }
+    return "FAILED";
+}
+
+ProcessingJobState parseProcessingState(const std::string_view state) {
+    if (state == "QUEUED") return ProcessingJobState::Queued;
+    if (state == "RUNNING") return ProcessingJobState::Running;
+    if (state == "COMPLETED") return ProcessingJobState::Completed;
+    if (state == "CANCELLED") return ProcessingJobState::Cancelled;
+    return ProcessingJobState::Failed;
+}
+
+ProcessingJobRecord processingJobFromStatement(sqlite3_stmt* statement) {
+    ProcessingJobRecord record;
+    record.jobId = sqlite3_column_int64(statement, 0);
+    if (sqlite3_column_type(statement, 1) != SQLITE_NULL) record.sessionId = sqlite3_column_int64(statement, 1);
+    record.pluginId = columnText(statement, 2);
+    record.inputPath = pathFromUtf8(columnText(statement, 3));
+    record.outputPath = pathFromUtf8(columnText(statement, 4));
+    record.state = parseProcessingState(columnText(statement, 5));
+    record.progress = sqlite3_column_double(statement, 6);
+    record.expectedDuration100ns = static_cast<std::uint64_t>(sqlite3_column_int64(statement, 7));
+    record.errorDetail = columnText(statement, 8);
+    record.createdUtc = columnText(statement, 9);
+    record.updatedUtc = columnText(statement, 10);
+    return record;
+}
+
 std::string categoryName(const DeviceCategory category) {
     switch (category) {
     case DeviceCategory::Camera: return "camera";
@@ -995,6 +1030,78 @@ std::vector<CopyJobRecord> SQLiteCatalog::incompleteCopyJobs(
         records.push_back(std::move(record));
     }
     return records;
+}
+
+std::int64_t SQLiteCatalog::enqueueProcessingJob(
+    const std::optional<std::int64_t> sessionId,
+    std::string pluginId,
+    const std::filesystem::path& inputPath,
+    const std::filesystem::path& outputPath,
+    const std::uint64_t expectedDuration100ns) {
+    if (pluginId.empty() || inputPath.empty() || outputPath.empty()) {
+        throw std::invalid_argument("Processing job requires plugin, input and output");
+    }
+    Statement statement(impl_->database_,
+        "INSERT INTO processing_jobs(session_id, plugin_id, input_path, output_path, expected_duration_100ns) "
+        "VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(plugin_id, input_path, output_path) DO UPDATE SET "
+        "session_id=excluded.session_id, expected_duration_100ns=excluded.expected_duration_100ns "
+        "RETURNING processing_job_id;");
+    if (sessionId) bindInt64(statement.get(), 1, *sessionId);
+    else sqlite3_bind_null(statement.get(), 1);
+    bindText(statement.get(), 2, pluginId);
+    bindText(statement.get(), 3, utf8Path(inputPath));
+    bindText(statement.get(), 4, utf8Path(outputPath));
+    bindInt64(statement.get(), 5, static_cast<std::int64_t>(expectedDuration100ns));
+    if (sqlite3_step(statement.get()) != SQLITE_ROW) throw std::runtime_error("Unable to enqueue processing job");
+    return sqlite3_column_int64(statement.get(), 0);
+}
+
+std::vector<ProcessingJobRecord> SQLiteCatalog::processingJobs(const std::size_t limit) const {
+    Statement statement(impl_->database_,
+        "SELECT processing_job_id, session_id, plugin_id, input_path, output_path, state, progress, "
+        "expected_duration_100ns, error_detail, created_utc, updated_utc FROM processing_jobs "
+        "ORDER BY processing_job_id DESC LIMIT ?1;");
+    bindInt64(statement.get(), 1, static_cast<std::int64_t>(limit));
+    std::vector<ProcessingJobRecord> result;
+    while (sqlite3_step(statement.get()) == SQLITE_ROW) result.push_back(processingJobFromStatement(statement.get()));
+    return result;
+}
+
+std::optional<ProcessingJobRecord> SQLiteCatalog::nextQueuedProcessingJob() const {
+    Statement statement(impl_->database_,
+        "SELECT processing_job_id, session_id, plugin_id, input_path, output_path, state, progress, "
+        "expected_duration_100ns, error_detail, created_utc, updated_utc FROM processing_jobs "
+        "WHERE state='QUEUED' ORDER BY processing_job_id LIMIT 1;");
+    if (sqlite3_step(statement.get()) != SQLITE_ROW) return std::nullopt;
+    return processingJobFromStatement(statement.get());
+}
+
+void SQLiteCatalog::updateProcessingJob(
+    const std::int64_t jobId,
+    const ProcessingJobState state,
+    const double progress,
+    std::string errorDetail) {
+    Statement statement(impl_->database_,
+        "UPDATE processing_jobs SET state=?2, progress=?3, error_detail=?4, "
+        "updated_utc=CURRENT_TIMESTAMP WHERE processing_job_id=?1;");
+    bindInt64(statement.get(), 1, jobId);
+    bindText(statement.get(), 2, processingStateName(state));
+    sqlite3_bind_double(statement.get(), 3, std::clamp(progress, 0.0, 1.0));
+    bindText(statement.get(), 4, errorDetail);
+    if (sqlite3_step(statement.get()) != SQLITE_DONE || sqlite3_changes(impl_->database_) != 1) {
+        throw std::runtime_error("Unable to update processing job");
+    }
+}
+
+void SQLiteCatalog::retryProcessingJob(const std::int64_t jobId) {
+    Statement statement(impl_->database_,
+        "UPDATE processing_jobs SET state='QUEUED', progress=0.0, error_detail='', "
+        "updated_utc=CURRENT_TIMESTAMP WHERE processing_job_id=?1 "
+        "AND state IN ('FAILED', 'CANCELLED', 'RUNNING');");
+    bindInt64(statement.get(), 1, jobId);
+    if (sqlite3_step(statement.get()) != SQLITE_DONE || sqlite3_changes(impl_->database_) != 1) {
+        throw std::runtime_error("Only failed, cancelled or interrupted processing jobs can be retried");
+    }
 }
 
 int SQLiteCatalog::schemaVersion() const {

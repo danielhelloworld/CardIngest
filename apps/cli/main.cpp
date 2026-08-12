@@ -5,6 +5,7 @@
 #include "cardingest/metadata/windows_shell_metadata_provider.hpp"
 #include "cardingest/scanner/media_scanner.hpp"
 #include "cardingest/planner/directory_template.hpp"
+#include "cardingest/processing/processing_pipeline.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
@@ -31,6 +32,13 @@ std::string utf8Text(const std::wstring& value) {
     WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()),
         result.data(), length, nullptr, nullptr);
     return result;
+}
+
+std::filesystem::path pathFromUtf8(const std::string& value) {
+    std::u8string encoded;
+    encoded.reserve(value.size());
+    for (const auto character : value) encoded.push_back(static_cast<char8_t>(character));
+    return std::filesystem::path(encoded);
 }
 
 cardingest::DeviceCategory parseCategory(const std::wstring& value) {
@@ -63,7 +71,10 @@ void printUsage() {
               << "  cardingest-cli import <source-directory> <destination-directory> [--fast]\n"
               << "  cardingest-cli config <library-directory> template <template-pattern>\n"
               << "  cardingest-cli config <library-directory> naming <preserve|normalized>\n"
-              << "  cardingest-cli config <library-directory> profile <device-id> <category> <make> <model> <timezone>\n";
+              << "  cardingest-cli config <library-directory> profile <device-id> <category> <make> <model> <timezone>\n"
+              << "  cardingest-cli process <library-directory> enqueue <proxy|gyroflow> <imported-video>\n"
+              << "  cardingest-cli process <library-directory> run\n"
+              << "  cardingest-cli process <library-directory> status\n";
 }
 
 cardingest::VolumeInfo volumeFor(
@@ -177,6 +188,51 @@ int setProfile(
     return 0;
 }
 
+cardingest::ProcessingPluginConfig processingConfig(cardingest::SQLiteCatalog& catalog) {
+    cardingest::ProcessingPluginConfig config;
+    if (const auto value = catalog.setting("ffmpeg_path")) config.ffmpegExecutable = pathFromUtf8(*value);
+    if (const auto value = catalog.setting("gyroflow_path")) config.gyroflowExecutable = pathFromUtf8(*value);
+    if (const auto value = catalog.setting("gyroflow_preset")) config.gyroflowPreset = pathFromUtf8(*value);
+    return config;
+}
+
+int enqueueProcessing(
+    const std::filesystem::path& library,
+    const std::wstring& kind,
+    const std::filesystem::path& input) {
+    const auto absoluteInput = std::filesystem::weakly_canonical(input);
+    if (!std::filesystem::is_regular_file(absoluteInput)) throw std::invalid_argument("Input video does not exist");
+    const std::string plugin = kind == L"proxy" ? "ffmpeg.proxy" :
+        kind == L"gyroflow" ? "gyroflow.stabilize" : throw std::invalid_argument("Processor must be proxy or gyroflow");
+    std::filesystem::create_directories(library / ".cardingest");
+    cardingest::SQLiteCatalog catalog(library / ".cardingest/catalog.db");
+    const auto output = cardingest::ProcessingPipeline::outputPath(library, absoluteInput, plugin);
+    const auto id = catalog.enqueueProcessingJob(std::nullopt, plugin, absoluteInput, output);
+    std::cout << "Queued processing job " << id << " -> " << utf8Path(output) << '\n';
+    return 0;
+}
+
+int runProcessing(const std::filesystem::path& library) {
+    cardingest::SQLiteCatalog catalog(library / ".cardingest/catalog.db");
+    cardingest::ProcessingPipeline pipeline(processingConfig(catalog));
+    pipeline.runQueued(catalog, std::stop_source{}.get_token(), [](const cardingest::ProcessingEvent& event) {
+        std::cout << event.jobId << " " << event.pluginId << " " << static_cast<int>(event.progress * 100.0)
+                  << "% " << event.message << '\n';
+    });
+    return 0;
+}
+
+int processingStatus(const std::filesystem::path& library) {
+    cardingest::SQLiteCatalog catalog(library / ".cardingest/catalog.db");
+    for (const auto& job : catalog.processingJobs()) {
+        std::cout << job.jobId << " " << job.pluginId << " " << static_cast<int>(job.progress * 100.0)
+                  << "% " << utf8Path(job.inputPath) << " -> " << utf8Path(job.outputPath);
+        if (!job.errorDetail.empty()) std::cout << " error=" << job.errorDetail;
+        std::cout << '\n';
+    }
+    return 0;
+}
+
 } // namespace
 
 int wmain(const int argc, const wchar_t* const argv[]) {
@@ -202,6 +258,15 @@ int wmain(const int argc, const wchar_t* const argv[]) {
         }
         if (command == L"config" && argc == 9 && std::wstring(argv[3]) == L"profile") {
             return setProfile(argv[2], argv[4], argv[5], argv[6], argv[7], argv[8]);
+        }
+        if (command == L"process" && argc == 6 && std::wstring(argv[3]) == L"enqueue") {
+            return enqueueProcessing(argv[2], argv[4], argv[5]);
+        }
+        if (command == L"process" && argc == 4 && std::wstring(argv[3]) == L"run") {
+            return runProcessing(argv[2]);
+        }
+        if (command == L"process" && argc == 4 && std::wstring(argv[3]) == L"status") {
+            return processingStatus(argv[2]);
         }
         printUsage();
         return 2;

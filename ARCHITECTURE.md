@@ -18,6 +18,8 @@ the same C++ services as the CLI and renders with Direct2D/DirectWrite.
 - `cardingest-transfer`: partial-file transfer, verification, commit, and recovery.
 - `cardingest-recovery`: startup reconciliation for incomplete and post-rename jobs.
 - `cardingest-scheduler`: bounded concurrency with one active read per source device.
+- `cardingest-processing`: durable external-tool plug-in queue, child-process containment,
+  progress parsing, retry, and atomic derived-media commit.
 - `cardingest-gui`: native Win32 + Direct2D/DirectWrite presentation.
 - `cardingest-application`: shared preview/import orchestration used by both GUI and CLI.
 
@@ -31,7 +33,8 @@ the same C++ services as the CLI and renders with Direct2D/DirectWrite.
 4. Destination collisions receive deterministic names. Existing content is not overwritten.
 5. Copy state is explicit and validated. `Committed` is terminal and is reachable only through
    `Verified`.
-6. External plugins and Gyroflow are explicitly outside this project phase.
+6. External media processors use a narrow adapter contract. They run only after verified import,
+   operate on committed destination media, and cannot overwrite sources or existing derivatives.
 7. Preview owns the scanned metadata, full source hashes, classification, and plan. Confirmation
    reuses this immutable snapshot; the transfer engine still rechecks source identity before
    commit, avoiding a second scan/hash pass without trusting changed media.
